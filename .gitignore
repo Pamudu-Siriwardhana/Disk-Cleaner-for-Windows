@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller output (attach DiskCleaner.exe to a GitHub Release instead of committing it)
+build/
+dist/
+*.spec
+
+# Generated icon (rebuilt by tools/make_icon.py)
+assets/app.png
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
