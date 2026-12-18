@@ -1,10 +1,9 @@
 """Finds files that are usually safe to remove to free up space.
 
 SAFETY: this module is strictly read-only. It only lists directories and reads
-file sizes. It never opens files for writing, never deletes, moves or renames
-anything, and never follows symbolic links or junctions. Deleting is left to
-the user in File Explorer, where Windows' own Recycle Bin and permission checks
-apply.
+file sizes, and never follows symbolic links or junctions. Deleting happens only
+in cleaner.py, only for items this scanner produced, and only after the user
+confirms it in the UI.
 """
 from __future__ import annotations
 
@@ -62,6 +61,8 @@ class Target:
     pattern: str | None = None      # only count files matching this (in the top folder)
     is_file: bool = False
     recycle: bool = False
+    deletable: bool = True          # False: the app offers "Open in Explorer" only
+    min_age_hours: float = 0        # only delete files older than this (temp folders)
 
 
 @dataclass
@@ -75,6 +76,9 @@ class ScanItem:
     safety: str
     select: bool = False        # open parent folder with the file selected
     partial: bool = False       # some sub-folders could not be read
+    action: str = "none"        # empty_recycle | purge | recycle_file | none
+    pattern: str | None = None  # purge: only files matching this, top folder only
+    min_age_hours: float = 0    # purge: keep files newer than this
 
 
 # --------------------------------------------------------------------------- known folders
@@ -151,9 +155,10 @@ def build_targets(drive_letter: str) -> list[Target]:
     t: list[Target] = [
         Target("Temporary files", "Your temporary files", (
             "Leftover files that apps create while running. Files still in use will be "
-            "skipped by Windows when you delete them."), temp, SAFE),
+            "skipped when you delete them."), temp, SAFE, min_age_hours=24),
         Target("Temporary files", "Windows temporary files", (
-            "Temporary files created by Windows and installers."), os.path.join(windir, "Temp"), SAFE),
+            "Temporary files created by Windows and installers."), os.path.join(windir, "Temp"), SAFE,
+            min_age_hours=24),
         Target("System cache", "Thumbnail cache", (
             "Picture previews used by File Explorer. Windows recreates them when needed. "
             "Delete only the thumbcache_*.db / iconcache_*.db files."),
@@ -190,7 +195,7 @@ def build_targets(drive_letter: str) -> list[Target]:
             "Your old Windows version, kept for 10 days after a big upgrade so you can go back. "
             "Remove it with the 'Windows Disk Cleanup' button (Clean up system files) - "
             "Explorer cannot delete it directly."),
-            os.path.join(drive_letter + "\\", "Windows.old"), REVIEW),
+            os.path.join(drive_letter + "\\", "Windows.old"), REVIEW, deletable=False),
         Target("Developer caches", "pip cache", "Downloaded Python packages. Re-downloaded when needed.",
                os.path.join(local, "pip", "cache"), SAFE),
         Target("Developer caches", "npm cache", "Downloaded Node.js packages. Re-downloaded when needed.",
@@ -205,7 +210,7 @@ def build_targets(drive_letter: str) -> list[Target]:
                os.path.join(home, ".m2", "repository"), REVIEW),
         Target("Your files", "Downloads folder", (
             "Files you downloaded. Often contains old installers and archives you no longer need, "
-            "but check each file before deleting."), downloads_folder(), PERSONAL),
+            "but check each file before deleting."), downloads_folder(), PERSONAL, deletable=False),
     ]
     t += _browser_cache_targets(local, roaming)
 
@@ -343,8 +348,17 @@ def scan_drive(drive_letter: str, cancel: threading.Event,
                                                recursive=tgt.pattern is None)
         if size <= 0 or (size < MIN_ITEM_SIZE and not tgt.recycle):
             continue
+        if not tgt.deletable:
+            action = "none"
+        elif tgt.recycle:
+            action = "empty_recycle"
+        elif tgt.is_file:
+            action = "recycle_file"
+        else:
+            action = "purge"
         item = ScanItem(tgt.category, tgt.title, tgt.description, tgt.path, size, count,
-                        tgt.safety, select=tgt.is_file, partial=partial)
+                        tgt.safety, select=tgt.is_file, partial=partial, action=action,
+                        pattern=tgt.pattern, min_age_hours=tgt.min_age_hours)
         items.append(item)
         on_item(item)
 
@@ -363,7 +377,7 @@ def scan_drive(drive_letter: str, cancel: threading.Event,
             break
         item = ScanItem("Large files", os.path.basename(path),
                         "A large file in your folders. Delete it only if you no longer need it.",
-                        path, size, 1, PERSONAL, select=True)
+                        path, size, 1, PERSONAL, select=True, action="recycle_file")
         items.append(item)
         on_item(item)
 

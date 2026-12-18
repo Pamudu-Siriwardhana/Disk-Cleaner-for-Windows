@@ -355,6 +355,10 @@ class AnimButton(QPushButton, HoverMixin):
             p.setBrush(T.mix(T.qc(T.NAVY_900, 0), T.qc(T.NAVY_800), h))
             p.setPen(QPen(T.mix(T.qc(T.GRAY_700), T.qc(T.NAVY_400), h), 1))
             text_color = T.mix(T.GRAY_200, T.WHITE, h) if enabled else T.qc(T.GRAY_500)
+        elif self.variant == "danger":
+            p.setBrush(T.mix(T.qc(T.BAD, 0), T.qc(T.BAD, 45), h) if enabled else QBrush(Qt.BrushStyle.NoBrush))
+            p.setPen(QPen(T.mix(T.qc(T.GRAY_700), T.qc(T.BAD), h) if enabled else T.qc(T.GRAY_800), 1))
+            text_color = T.mix(T.GRAY_200, T.WHITE, h) if enabled else T.qc(T.GRAY_600)
         else:  # subtle
             p.setBrush(T.mix(T.qc(T.NAVY_800, 0), T.qc(T.NAVY_800, 220), h))
             p.setPen(Qt.PenStyle.NoPen)
@@ -735,8 +739,18 @@ CATEGORY_GLYPH = {
 }
 
 
+DELETE_LABELS = {
+    "purge": ("Delete", "Permanently deletes the files in this folder (the folder itself stays). "
+                        "Files in use are skipped. You will be asked to confirm."),
+    "recycle_file": ("Recycle", "Moves this file to the Recycle Bin. You will be asked to confirm."),
+    "empty_recycle": ("Empty", "Empties the Recycle Bin for this drive. You will be asked to confirm."),
+    "none": ("Delete", "Your personal files: open the folder in Explorer and choose what to delete yourself."),
+}
+
+
 class ResultRow(QFrame, HoverMixin):
     open_requested = Signal(object)
+    delete_requested = Signal(object)
 
     def __init__(self, item, parent: QWidget | None = None):
         super().__init__(parent)
@@ -781,27 +795,77 @@ class ResultRow(QFrame, HoverMixin):
 
         size_box = QVBoxLayout()
         size_box.setSpacing(0)
-        size = QLabel(human_size(item.size))
-        size.setFont(T.font(11, QFont.Weight.DemiBold))
-        size.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        count = QLabel(f"{item.count:,} file{'s' if item.count != 1 else ''}" if item.category != "Recycle Bin"
-                       else f"{item.count:,} item{'s' if item.count != 1 else ''}")
-        count.setProperty("role", "muted")
-        count.setFont(T.font(8))
-        count.setAlignment(Qt.AlignmentFlag.AlignRight)
-        size_box.addWidget(size)
-        size_box.addWidget(count)
+        self.size_lbl = QLabel()
+        self.size_lbl.setFont(T.font(11, QFont.Weight.DemiBold))
+        self.size_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.count_lbl = QLabel()
+        self.count_lbl.setProperty("role", "muted")
+        self.count_lbl.setFont(T.font(8))
+        self.count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        size_box.addWidget(self.size_lbl)
+        size_box.addWidget(self.count_lbl)
         wrap = QWidget()
         wrap.setLayout(size_box)
         wrap.setFixedWidth(92)
         lay.addWidget(wrap)
+        self.update_item(item.size, item.count)
 
         btn_text = "Show in Explorer" if item.select else "Open in Explorer"
         self.btn = AnimButton(btn_text, "open", "ghost")
-        self.btn.setFixedWidth(170)
-        self.btn.setToolTip("Opens this location in File Explorer so you can review and delete files yourself.")
+        self.btn.setFixedWidth(162)
+        self.btn.setToolTip("Opens this location in File Explorer so you can review it yourself.")
         self.btn.clicked.connect(lambda: self.open_requested.emit(self.item))
         lay.addWidget(self.btn)
+
+        label, tip = DELETE_LABELS.get(item.action, DELETE_LABELS["none"])
+        if item.action == "none" and "Windows.old" in item.path:
+            tip = "Windows.old can only be removed with Windows Disk Cleanup (button in the sidebar)."
+        self.del_btn = AnimButton(label, "clean", "danger")
+        self.del_btn.setFixedWidth(112)
+        self.del_btn.setToolTip(tip)
+        self.del_btn.setEnabled(item.action != "none")
+        self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self))
+        lay.addWidget(self.del_btn)
+
+    def update_item(self, size: int, count: int) -> None:
+        self.item.size, self.item.count = size, count
+        self.size_lbl.setText(human_size(size))
+        noun = "item" if self.item.category == "Recycle Bin" else "file"
+        self.count_lbl.setText(f"{count:,} {noun}{'s' if count != 1 else ''}")
+
+    def set_busy(self, text: str | None) -> None:
+        """Show a status (e.g. 'Deleting...') in place of the file count and lock the buttons."""
+        busy = text is not None
+        self.btn.setEnabled(not busy)
+        self.del_btn.setEnabled(not busy and self.item.action != "none")
+        if busy:
+            self.count_lbl.setText(text)
+
+    def collapse(self, on_done: Callable[[], None] | None = None) -> None:
+        """Fade out and shrink the row, then remove it."""
+        effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(effect)
+        start_h = self.height()
+        anim = QVariantAnimation(self)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        anim.setDuration(420)
+        anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+
+        def step(v: float) -> None:
+            effect.setOpacity(v)
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(max(0, round(start_h * v)))
+
+        def done() -> None:
+            self.hide()
+            if on_done:
+                on_done()
+            self.deleteLater()
+
+        anim.valueChanged.connect(step)
+        anim.finished.connect(done)
+        anim.start(QVariantAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def resizeEvent(self, e) -> None:
         fm = QFontMetrics(self.sub.font())

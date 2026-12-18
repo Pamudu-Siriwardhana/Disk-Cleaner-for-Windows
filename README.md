@@ -1,18 +1,23 @@
 # Disk Cleaner for Windows
 
-A safe, read-only disk cleanup helper for Windows 10 and 11, with a navy, gray, white and black theme.
+A safe disk cleanup helper for Windows 10 and 11, with a navy, gray, white and black theme.
 
 - **Storage**: used and free space for every drive, shown on an animated gauge.
 - **Temperature**: live drive temperature with the drive's own warning and critical limits, plus a 2-minute history chart.
 - **Disk health**: a health score from the drive's SMART data (life remaining, spare blocks, power-on time, data written, media errors). Drives without SMART data fall back to Windows' own health status.
-- **Files you can delete**: temp files, caches, crash dumps, the Recycle Bin, Windows Update leftovers, developer caches, your Downloads folder and your largest files. Each item has an **Open in Explorer** button.
+- **Files you can delete**: temp files, caches, crash dumps, the Recycle Bin, Windows Update leftovers, developer caches, your Downloads folder and your largest files. Each item has an **Open in Explorer** button and a **Delete** button.
 
 ## Safety
 
-- **The app never deletes, moves or changes any file.** It only reads folder sizes and disk information. You delete files yourself in File Explorer, and they go to the Recycle Bin.
+- **Nothing is deleted without your confirmation.** Every Delete click shows what will be removed, how much, and whether it can be undone.
+- **Delete** clears the *contents* of cache and temp folders; the folders themselves stay. Files in use are skipped, and temp files changed in the last 24 hours are kept.
+- **Large files go to the Recycle Bin** (the **Recycle** button), so you can restore them. Windows warns you if a file is too big for the Recycle Bin.
+- **Empty** empties the Recycle Bin for that drive only.
+- Your **Downloads folder** and **Windows.old** have no Delete button. Open Downloads in Explorer and choose files yourself; remove Windows.old with Windows Disk Cleanup.
+- The delete code only accepts locations the scanner itself found, and always refuses drive roots, Windows, Program Files, ProgramData and your user folders.
 - It runs as a normal user, without administrator rights. "Restart as administrator" is optional.
 - Disks are opened in query-only mode (access mask 0), so the app cannot read or write disk data.
-- It never follows symbolic links or junctions, and the large-file search skips Windows, Program Files, ProgramData and AppData.
+- Scanning and deleting never follow symbolic links or junctions, and the large-file search skips Windows, Program Files, ProgramData and AppData.
 - Cloud and virtual drives (Google Drive, OneDrive mounts and similar) are detected. The app doesn't walk them, so it won't trigger downloads.
 - Every item is labelled **Safe to delete**, **Review first** or **Your files**.
 
@@ -47,7 +52,8 @@ main.py                     entry point
 disk_cleaner/
   winapi.py                 read-only Windows API calls (IOCTLs, volumes, Recycle Bin, Explorer)
   disk_info.py              drives, temperature, SMART health score
-  scanner.py                finds cleanable locations (never deletes)
+  scanner.py                finds cleanable locations (read-only)
+  cleaner.py                guarded delete: folder contents, Recycle Bin, empty Recycle Bin
   ui/theme.py               colours and style sheet
   ui/widgets.py             animated gauges, cards, buttons, rows, toast, app icon
   ui/main_window.py         main window

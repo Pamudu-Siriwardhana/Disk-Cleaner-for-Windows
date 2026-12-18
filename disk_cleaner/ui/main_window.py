@@ -10,7 +10,7 @@ from PySide6.QtGui import QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
-from .. import APP_NAME, APP_VERSION, disk_info, scanner, winapi
+from .. import APP_NAME, APP_VERSION, cleaner, disk_info, scanner, winapi
 from . import theme as T
 from .widgets import (GLYPH, AnimButton, Card, CategoryHeader, DriveButton, Gauge, PulseDot,
                       ResultRow, ShimmerBar, Sparkline, StatChip, Toast, draw_app_icon, fade_in,
@@ -35,6 +35,8 @@ class Bridge(QObject):
     scan_progress = Signal(str, str, float)        # drive, message, fraction
     scan_item = Signal(str, object)                # drive, ScanItem
     scan_done = Signal(str, bool)                  # drive, cancelled
+    delete_progress = Signal(object, int, int)     # row, bytes freed, files deleted
+    delete_done = Signal(str, object, object, object, object)  # drive, item, row, result, remaining
 
 
 class MainWindow(QMainWindow):
@@ -50,6 +52,10 @@ class MainWindow(QMainWindow):
         self.bridge.scan_progress.connect(self._on_scan_progress)
         self.bridge.scan_item.connect(self._on_scan_item)
         self.bridge.scan_done.connect(self._on_scan_done)
+        self.bridge.delete_progress.connect(self._on_delete_progress)
+        self.bridge.delete_done.connect(self._on_delete_done)
+        self.deleting = False
+        self.delete_cancel = threading.Event()
 
         self.drives: list[disk_info.Drive] = []
         self.drive_buttons: dict[str, DriveButton] = {}
@@ -169,7 +175,7 @@ class MainWindow(QMainWindow):
             v.addWidget(b3)
 
         v.addSpacing(6)
-        ver = QLabel(f"v{APP_VERSION}  ·  read-only, never deletes files")
+        ver = QLabel(f"v{APP_VERSION}  ·  deletes only what you confirm")
         ver.setProperty("role", "muted")
         ver.setFont(T.font(8))
         v.addWidget(ver)
@@ -320,8 +326,8 @@ class MainWindow(QMainWindow):
         t.setSpacing(3)
         h2 = QLabel("Files you can delete")
         h2.setFont(T.font(14, QFont.Weight.DemiBold))
-        sub = QLabel("Disk Cleaner never deletes anything by itself. Open a location, review it, and delete "
-                     "what you don't need in File Explorer (deleted files go to the Recycle Bin).")
+        sub = QLabel("Delete clears caches and temporary files after you confirm; large personal files go to "
+                     "the Recycle Bin. Prefer to choose yourself? Open any location in File Explorer.")
         sub.setWordWrap(True)
         sub.setProperty("role", "muted")
         sub.setFont(T.font(9))
@@ -670,7 +676,7 @@ class MainWindow(QMainWindow):
         else:
             self.scan_btn.setText("Scan again" if d.letter in self.results else "Scan drive")
             self.scan_btn.glyph = GLYPH["refresh"] if d.letter in self.results else GLYPH["search"]
-            self.scan_btn.setEnabled(True)
+            self.scan_btn.setEnabled(not self.deleting)
         self.scan_btn.update()
         running_here = self.scanning_letter == d.letter
         self.progress.setVisible(running_here)
@@ -778,6 +784,7 @@ class MainWindow(QMainWindow):
             self.results_box.addWidget(header)
         row = ResultRow(item)
         row.open_requested.connect(self._open_item)
+        row.delete_requested.connect(self._delete_row)
         # insert after the last row of the same category (keeps groups together)
         idx = self.results_box.indexOf(header) + 1
         while idx < self.results_box.count():
@@ -871,6 +878,148 @@ class MainWindow(QMainWindow):
         else:
             self.toast.show_message("That location no longer exists. Try scanning again.")
 
+    # ------------------------------------------------------------------ deleting
+
+    def _confirm_delete(self, item: scanner.ScanItem) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setIcon(QMessageBox.Icon.Warning)
+        size = human_size(item.size)
+        if item.action == "empty_recycle":
+            box.setText(f"Empty the Recycle Bin on {self.current.letter}?")
+            info = (f"{item.count:,} items ({size}) will be permanently deleted.\n\n"
+                    "This can't be undone.")
+            ok_text = "Empty Recycle Bin"
+        elif item.action == "recycle_file":
+            box.setText(f"Move \u201c{os.path.basename(item.path)}\u201d to the Recycle Bin?")
+            info = (f"{size}\n{item.path}\n\nYou can restore it from the Recycle Bin. The space is freed "
+                    "when you empty the Recycle Bin.")
+            ok_text = "Move to Recycle Bin"
+        else:
+            box.setText(f"Delete the files in \u201c{item.title}\u201d?")
+            info = (f"About {size} in {item.count:,} files will be permanently deleted from:\n{item.path}\n\n"
+                    "The folder itself stays, and files that are in use are skipped.")
+            if item.min_age_hours:
+                info += f" Files changed in the last {item.min_age_hours:.0f} hours are kept."
+            if item.safety == scanner.SAFE:
+                info += "\n\nApps recreate these files automatically when they need them."
+            else:
+                info += f"\n\nReview first: {item.description}"
+            if item.category == "Browser cache":
+                info += "\n\nTip: close the browser first so more files can be removed."
+            ok_text = "Delete files"
+        box.setInformativeText(info)
+        yes = box.addButton(ok_text, QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _delete_row(self, row: ResultRow) -> None:
+        item = row.item
+        letter = self.current.letter if self.current else ""
+        if self.deleting:
+            self.toast.show_message("Please wait for the current deletion to finish.")
+            return
+        if self.scanning_letter:
+            self.toast.show_message("Please wait for the scan to finish first.")
+            return
+        if not self._confirm_delete(item):
+            return
+        self.deleting = True
+        self._update_scan_button()
+        row.set_busy("Deleting...")
+        hwnd = int(self.winId())
+
+        if item.action in ("recycle_file", "empty_recycle"):
+            # Shell operations run on the UI thread so Windows can show its own dialogs.
+            try:
+                if item.action == "recycle_file":
+                    res = cleaner.recycle_file(item, hwnd)
+                    remaining = (0, 0) if res.deleted else (item.size, item.count)
+                else:
+                    res = cleaner.empty_recycle_bin(letter, hwnd)
+                    remaining = winapi.recycle_bin_info(letter)
+                self._on_delete_done(letter, item, row, res, remaining)
+            except cleaner.DeleteRefused as exc:
+                self._on_delete_done(letter, item, row, None, str(exc))
+            except OSError as exc:
+                self._on_delete_done(letter, item, row, None, f"Could not delete: {exc.strerror or exc}")
+            return
+
+        self.delete_cancel = cancel = threading.Event()
+
+        def work() -> None:
+            try:
+                res = cleaner.purge_folder(
+                    item, cancel, lambda freed, n: self._emit("delete_progress", row, freed, n))
+                size, count, _ = scanner.folder_size(item.path, threading.Event(), item.pattern,
+                                                     recursive=item.pattern is None)
+                self._emit("delete_done", letter, item, row, res, (size, count))
+            except cleaner.DeleteRefused as exc:
+                self._emit("delete_done", letter, item, row, None, str(exc))
+            except Exception as exc:  # never crash the UI
+                self._emit("delete_done", letter, item, row, None, f"Could not delete: {exc}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_delete_progress(self, row: ResultRow, freed: int, deleted: int) -> None:
+        try:
+            row.set_busy(f"Freed {human_size(freed)}")
+        except RuntimeError:
+            pass  # the row was removed (e.g. another drive was selected)
+
+    def _on_delete_done(self, letter: str, item: scanner.ScanItem, row: ResultRow,
+                        res: cleaner.DeleteResult | None, remaining) -> None:
+        self.deleting = False
+        self._update_scan_button()
+        try:
+            row.isVisible()
+            row_alive = True
+        except RuntimeError:
+            row_alive = False
+
+        if res is None:  # refused or failed
+            if row_alive:
+                row.set_busy(None)
+                row.update_item(item.size, item.count)
+            self.toast.show_message(str(remaining))
+            return
+
+        size, count = remaining
+        gone = size < scanner.MIN_ITEM_SIZE and item.action != "empty_recycle" or size == 0
+        if gone:
+            items = self.results.get(letter, [])
+            if item in items:
+                items.remove(item)
+        else:
+            item.size, item.count = size, count
+
+        if row_alive:
+            if gone:
+                def removed() -> None:
+                    if row in self.rows:
+                        self.rows.remove(row)
+                    self._update_headers()
+                    self._update_empty_state()
+                row.collapse(removed)
+            else:
+                row.set_busy(None)
+                row.update_item(size, count)
+        self._update_totals()
+        self._refresh_usage()
+
+        verb = "Moved to Recycle Bin" if res.recycled else "Freed"
+        if res.recycled and not res.deleted:
+            msg = "The file was not moved. It may be open in another app."
+        elif res.deleted == 0 and res.freed == 0:
+            msg = "Nothing could be deleted - the files are in use or need administrator rights."
+        else:
+            msg = f"{verb} {human_size(res.freed)}"
+            if res.skipped:
+                msg += f"  ·  {res.skipped:,} file{'s' if res.skipped != 1 else ''} skipped (in use or protected)"
+        self.toast.show_message(msg, 4200)
+
     # ------------------------------------------------------------------ windows tools
 
     def _open_cleanmgr(self) -> None:
@@ -886,7 +1035,8 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.Icon.Question)
         box.setText("Restart Disk Cleaner as administrator?")
         box.setInformativeText("This is optional. It lets the app measure protected folders completely "
-                               "and read wear counters on SATA drives. The app still never deletes files.")
+                               "and read wear counters on SATA drives. It also lets Delete clear "
+                               "protected folders such as Windows Temp.")
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if box.exec() == QMessageBox.StandardButton.Yes:
             if winapi.relaunch_as_admin():
@@ -902,4 +1052,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e) -> None:
         self.cancel_event.set()
+        self.delete_cancel.set()
         super().closeEvent(e)
