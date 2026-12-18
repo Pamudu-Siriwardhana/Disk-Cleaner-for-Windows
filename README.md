@@ -13,6 +13,7 @@ A safe disk cleanup helper for Windows 10 and 11, with a navy, gray, white and b
 - **Delete** clears the *contents* of cache and temp folders; the folders themselves stay. Files in use are skipped, and temp files changed in the last 24 hours are kept.
 - **Large files go to the Recycle Bin** (the **Recycle** button), so you can restore them. Windows warns you if a file is too big for the Recycle Bin.
 - **Empty** empties the Recycle Bin for that drive only.
+- **Delete all** (on the *Safe to delete* tab) cleans every safe item in one go, after one confirmation that lists what will happen. Emptying the Recycle Bin is a separate checkbox there, and **Stop** halts it after the current item. Personal files are never included.
 - Your **Downloads folder** and **Windows.old** have no Delete button. Open Downloads in Explorer and choose files yourself; remove Windows.old with Windows Disk Cleanup.
 - The delete code only accepts locations the scanner itself found, and always refuses drive roots, Windows, Program Files, ProgramData and your user folders.
 - It runs as a normal user, without administrator rights. "Restart as administrator" is optional.

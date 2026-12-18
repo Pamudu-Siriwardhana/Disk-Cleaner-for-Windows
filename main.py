@@ -76,6 +76,9 @@ def main() -> int:
             window.cancel_event.set()
             app.quit()
 
+        flt = os.environ.get("DISK_CLEANER_SCREENSHOT_FILTER")  # e.g. "safe"
+        if flt in getattr(window, "chips", {}):
+            QTimer.singleShot(max(0, delay - 1500), window.chips[flt].click)
         QTimer.singleShot(delay, grab)
     return app.exec()
 

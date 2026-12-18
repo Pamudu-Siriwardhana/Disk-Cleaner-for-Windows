@@ -37,6 +37,9 @@ class Bridge(QObject):
     scan_done = Signal(str, bool)                  # drive, cancelled
     delete_progress = Signal(object, int, int)     # row, bytes freed, files deleted
     delete_done = Signal(str, object, object, object, object)  # drive, item, row, result, remaining
+    bulk_progress = Signal(str, int, int, str, object)  # drive, index, total, title, row
+    bulk_item = Signal(str, object, object, object, object)    # like delete_done, during "Delete all"
+    bulk_done = Signal(str, bool)                               # drive, stopped
 
 
 class MainWindow(QMainWindow):
@@ -54,7 +57,15 @@ class MainWindow(QMainWindow):
         self.bridge.scan_done.connect(self._on_scan_done)
         self.bridge.delete_progress.connect(self._on_delete_progress)
         self.bridge.delete_done.connect(self._on_delete_done)
+        self.bridge.bulk_progress.connect(self._on_bulk_progress)
+        self.bridge.bulk_item.connect(self._on_bulk_item)
+        self.bridge.bulk_done.connect(self._on_bulk_done)
         self.deleting = False
+        self.bulk_running = False
+        self.bulk_letter: str | None = None
+        self.bulk_rows: list[ResultRow] = []
+        self.bulk_totals = cleaner.DeleteResult()
+        self.bulk_failed = 0
         self.delete_cancel = threading.Event()
 
         self.drives: list[disk_info.Drive] = []
@@ -376,6 +387,40 @@ class MainWindow(QMainWindow):
         card.body.addSpacing(6)
         card.body.addLayout(chips)
 
+        # "Delete all" bar, shown on the "Safe to delete" tab
+        self.bulk_bar = QFrame()
+        self.bulk_bar.setObjectName("BulkBar")
+        self.bulk_bar.setStyleSheet(
+            f"#BulkBar {{ background: rgba(91,127,214,22); border: 1px solid {T.NAVY_600};"
+            " border-radius: 12px; }")
+        bb = QHBoxLayout(self.bulk_bar)
+        bb.setContentsMargins(16, 10, 10, 10)
+        bb.setSpacing(12)
+        bulk_icon = QLabel(GLYPH["shield"])
+        bulk_icon.setFont(icon_font(13))
+        bulk_icon.setStyleSheet(f"color: {T.NAVY_400};")
+        bb.addWidget(bulk_icon)
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        self.bulk_title = QLabel("")
+        self.bulk_title.setFont(T.font(10, QFont.Weight.DemiBold))
+        self.bulk_sub = QLabel("Caches and temporary files only. Files in use are skipped; "
+                               "your personal files are never included.")
+        self.bulk_sub.setProperty("role", "muted")
+        self.bulk_sub.setFont(T.font(8.5))
+        self.bulk_sub.setWordWrap(True)
+        texts.addWidget(self.bulk_title)
+        texts.addWidget(self.bulk_sub)
+        bb.addLayout(texts, 1)
+        self.bulk_btn = AnimButton("Delete all", "clean", "danger")
+        self.bulk_btn.setFixedWidth(150)
+        self.bulk_btn.setMinimumHeight(40)
+        self.bulk_btn.setToolTip("Deletes every item in the Safe to delete list. You will be asked to confirm.")
+        self.bulk_btn.clicked.connect(self._bulk_clicked)
+        bb.addWidget(self.bulk_btn)
+        self.bulk_bar.hide()
+        card.body.addWidget(self.bulk_bar)
+
         self.results_box = QVBoxLayout()
         self.results_box.setSpacing(8)
         card.body.addLayout(self.results_box)
@@ -678,9 +723,10 @@ class MainWindow(QMainWindow):
             self.scan_btn.glyph = GLYPH["refresh"] if d.letter in self.results else GLYPH["search"]
             self.scan_btn.setEnabled(not self.deleting)
         self.scan_btn.update()
-        running_here = self.scanning_letter == d.letter
+        running_here = self.scanning_letter == d.letter or (self.bulk_running and self.bulk_letter == d.letter)
         self.progress.setVisible(running_here)
         self.progress_lbl.setVisible(running_here)
+        self._update_bulk_bar()
 
     def _scan_clicked(self) -> None:
         if self.scanning_letter and self.current and self.scanning_letter == self.current.letter:
@@ -832,6 +878,7 @@ class MainWindow(QMainWindow):
             self.lbl_freeable.setText(human_size(total(scanner.SAFE)[0]))
         else:
             self.lbl_freeable.setText("Scan to see")
+        self._update_bulk_bar()
 
     def _update_empty_state(self) -> None:
         d = self.current
@@ -867,6 +914,7 @@ class MainWindow(QMainWindow):
                 delay += 30
         self._update_headers()
         self._update_empty_state()
+        self._update_bulk_bar(animate=True)
 
     def _open_item(self, item: scanner.ScanItem) -> None:
         ok = winapi.open_in_explorer(item.path, select=item.select)
@@ -973,6 +1021,24 @@ class MainWindow(QMainWindow):
                         res: cleaner.DeleteResult | None, remaining) -> None:
         self.deleting = False
         self._update_scan_button()
+        self._apply_delete_result(letter, item, row, res, remaining)
+        if res is None:
+            self.toast.show_message(str(remaining))
+            return
+        verb = "Moved to Recycle Bin" if res.recycled else "Freed"
+        if res.recycled and not res.deleted:
+            msg = "The file was not moved. It may be open in another app."
+        elif res.deleted == 0 and res.freed == 0:
+            msg = "Nothing could be deleted - the files are in use or need administrator rights."
+        else:
+            msg = f"{verb} {human_size(res.freed)}"
+            if res.skipped:
+                msg += f"  ·  {res.skipped:,} file{'s' if res.skipped != 1 else ''} skipped (in use or protected)"
+        self.toast.show_message(msg, 4200)
+
+    def _apply_delete_result(self, letter: str, item: scanner.ScanItem, row: ResultRow,
+                             res: cleaner.DeleteResult | None, remaining) -> None:
+        """Update the row, the stored results and the totals after one item was deleted."""
         try:
             row.isVisible()
             row_alive = True
@@ -983,7 +1049,6 @@ class MainWindow(QMainWindow):
             if row_alive:
                 row.set_busy(None)
                 row.update_item(item.size, item.count)
-            self.toast.show_message(str(remaining))
             return
 
         size, count = remaining
@@ -1009,16 +1074,197 @@ class MainWindow(QMainWindow):
         self._update_totals()
         self._refresh_usage()
 
-        verb = "Moved to Recycle Bin" if res.recycled else "Freed"
-        if res.recycled and not res.deleted:
-            msg = "The file was not moved. It may be open in another app."
-        elif res.deleted == 0 and res.freed == 0:
-            msg = "Nothing could be deleted - the files are in use or need administrator rights."
+    # ------------------------------------------------------------------ delete all (safe items)
+
+    def _safe_bulk_rows(self) -> list[ResultRow]:
+        return [r for r in self.rows if r.item.safety == scanner.SAFE and r.item.action != "none"]
+
+    def _update_bulk_bar(self, animate: bool = False) -> None:
+        d = self.current
+        rows = self._safe_bulk_rows()
+        running_here = self.bulk_running and d is not None and self.bulk_letter == d.letter
+        show = (self.filter == scanner.SAFE and d is not None and d.letter in self.results
+                and (bool(rows) or running_here))
+        was_hidden = self.bulk_bar.isHidden()
+        self.bulk_bar.setVisible(show)
+        if not show:
+            return
+        if animate and was_hidden:
+            fade_in(self.bulk_bar, 380)
+        if running_here:
+            self.bulk_title.setText("Deleting safe items...")
+            self.bulk_btn.setText("Stop")
+            self.bulk_btn.glyph = GLYPH["cancel"]
+            self.bulk_btn.setEnabled(True)
+        elif self.scanning_letter:
+            self.bulk_title.setText("Scan in progress...")
+            self.bulk_btn.setText("Delete all")
+            self.bulk_btn.glyph = GLYPH["clean"]
+            self.bulk_btn.setEnabled(False)
         else:
-            msg = f"{verb} {human_size(res.freed)}"
-            if res.skipped:
-                msg += f"  ·  {res.skipped:,} file{'s' if res.skipped != 1 else ''} skipped (in use or protected)"
-        self.toast.show_message(msg, 4200)
+            size = sum(r.item.size for r in rows)
+            self.bulk_title.setText(f"Delete all {len(rows)} safe item{'s' if len(rows) != 1 else ''}"
+                                    f"  ·  {human_size(size)}")
+            self.bulk_btn.setText("Delete all")
+            self.bulk_btn.glyph = GLYPH["clean"]
+            self.bulk_btn.setEnabled(not self.deleting)
+        self.bulk_btn.update()
+
+    def _confirm_bulk(self, rows: list[ResultRow]) -> tuple[bool, bool]:
+        """Ask before deleting. Returns (confirmed, include_recycle_bin)."""
+        from PySide6.QtWidgets import QCheckBox
+
+        folders = [r for r in rows if r.item.action == "purge"]
+        files = [r for r in rows if r.item.action == "recycle_file"]
+        bins = [r for r in rows if r.item.action == "empty_recycle"]
+        total = sum(r.item.size for r in rows)
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"Delete all {len(rows)} safe items on {self.current.letter}?")
+        lines = [f"About {human_size(total)} will be freed:", ""]
+        if folders:
+            lines.append(f"\u2022 {len(folders)} cache and temp folders: their files are permanently deleted "
+                         f"({human_size(sum(r.item.size for r in folders))}). The folders themselves stay.")
+        if files:
+            lines.append(f"\u2022 {len(files)} file{'s' if len(files) != 1 else ''} moved to the Recycle Bin "
+                         f"({human_size(sum(r.item.size for r in files))}).")
+        if bins:
+            lines.append(f"\u2022 Recycle Bin: {bins[0].item.count:,} items permanently deleted "
+                         f"({human_size(bins[0].item.size)}). This can't be undone.")
+        lines += ["", "Files in use are skipped, and temp files changed in the last 24 hours are kept. "
+                      "Apps recreate caches when they need them. Your personal files are not included.",
+                  "", "Tip: close your web browsers first so their caches can be cleared."]
+        box.setInformativeText("\n".join(lines))
+        check = None
+        if bins:
+            check = QCheckBox("Also empty the Recycle Bin")
+            check.setChecked(True)
+            box.setCheckBox(check)
+        yes = box.addButton("Delete all", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is yes, bool(check and check.isChecked())
+
+    def _bulk_clicked(self) -> None:
+        if self.bulk_running:
+            self.delete_cancel.set()
+            self.bulk_title.setText("Stopping after the current item...")
+            self.bulk_btn.setEnabled(False)
+            return
+        if self.deleting:
+            self.toast.show_message("Please wait for the current deletion to finish.")
+            return
+        if self.scanning_letter or not self.current:
+            self.toast.show_message("Please wait for the scan to finish first.")
+            return
+        rows = self._safe_bulk_rows()
+        if not rows:
+            return
+        ok, include_bin = self._confirm_bulk(rows)
+        if not ok:
+            return
+        if not include_bin:
+            rows = [r for r in rows if r.item.action != "empty_recycle"]
+            if not rows:
+                return
+
+        letter = self.current.letter
+        self.deleting = True
+        self.bulk_running = True
+        self.bulk_letter = letter
+        self.bulk_rows = rows
+        self.bulk_totals = cleaner.DeleteResult()
+        self.bulk_failed = 0
+        self.delete_cancel = cancel = threading.Event()
+        for r in rows:
+            r.set_busy("Waiting...")
+        self.progress.start()
+        self.progress.set_value(0.02)
+        self.progress_lbl.setText("Preparing...")
+        self._update_scan_button()
+        self._update_bulk_bar()
+
+        # Shell operations (Recycle Bin) run on the UI thread so Windows can show its own dialogs.
+        hwnd = int(self.winId())
+        for r in [r for r in rows if r.item.action in ("recycle_file", "empty_recycle")]:
+            item = r.item
+            r.set_busy("Deleting...")
+            try:
+                if item.action == "recycle_file":
+                    res = cleaner.recycle_file(item, hwnd)
+                    remaining = (0, 0) if res.deleted else (item.size, item.count)
+                else:
+                    res = cleaner.empty_recycle_bin(letter, hwnd)
+                    remaining = winapi.recycle_bin_info(letter)
+                self._on_bulk_item(letter, item, r, res, remaining)
+            except (cleaner.DeleteRefused, OSError) as exc:
+                self._on_bulk_item(letter, item, r, None, str(exc))
+
+        jobs = [(r.item, r) for r in rows if r.item.action == "purge"]
+
+        def work() -> None:
+            stopped = False
+            for i, (item, row) in enumerate(jobs):
+                if cancel.is_set():
+                    stopped = True
+                    break
+                self._emit("bulk_progress", letter, i, len(jobs), item.title, row)
+                try:
+                    res = cleaner.purge_folder(item, cancel)
+                    size, count, _ = scanner.folder_size(item.path, threading.Event(), item.pattern,
+                                                         recursive=item.pattern is None)
+                    self._emit("bulk_item", letter, item, row, res, (size, count))
+                except Exception as exc:  # refused or failed: report and continue with the next
+                    self._emit("bulk_item", letter, item, row, None, str(exc))
+            self._emit("bulk_done", letter, stopped or cancel.is_set())
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_bulk_progress(self, letter: str, index: int, total: int, title: str, row: ResultRow) -> None:
+        try:
+            row.set_busy("Deleting...")
+        except RuntimeError:
+            pass
+        if self.current and self.current.letter == letter:
+            self.progress.set_value(max(0.02, index / max(1, total)))
+            self.progress_lbl.setText(f"Deleting {index + 1} of {total}  ·  {title}")
+
+    def _on_bulk_item(self, letter: str, item: scanner.ScanItem, row: ResultRow,
+                      res: cleaner.DeleteResult | None, remaining) -> None:
+        if res is None:
+            self.bulk_failed += 1
+        else:
+            t = self.bulk_totals
+            t.freed += res.freed
+            t.deleted += res.deleted
+            t.skipped += res.skipped
+        self._apply_delete_result(letter, item, row, res, remaining)
+
+    def _on_bulk_done(self, letter: str, stopped: bool) -> None:
+        self.deleting = False
+        self.bulk_running = False
+        self.progress.set_value(1.0)
+        self.progress.stop()
+        for r in self.bulk_rows:  # rows that were never reached (stopped early)
+            try:
+                if r.count_lbl.text() in ("Waiting...", "Deleting..."):
+                    r.set_busy(None)
+                    r.update_item(r.item.size, r.item.count)
+            except RuntimeError:
+                pass
+        self.bulk_rows = []
+        self._update_scan_button()
+        self._update_totals()
+        self._update_empty_state()
+        t = self.bulk_totals
+        msg = ("Stopped  ·  " if stopped else "Done  ·  ") + f"freed {human_size(t.freed)}"
+        if t.skipped:
+            msg += f"  ·  {t.skipped:,} files skipped (in use or protected)"
+        if self.bulk_failed:
+            msg += f"  ·  {self.bulk_failed} location{'s' if self.bulk_failed != 1 else ''} could not be cleaned"
+        self.toast.show_message(msg, 5200)
 
     # ------------------------------------------------------------------ windows tools
 
